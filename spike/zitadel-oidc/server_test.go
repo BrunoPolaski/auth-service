@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	jose "github.com/go-jose/go-jose/v3"
+	"github.com/jackc/pgx/v5/pgxpool"
 )
 
 const (
@@ -47,7 +48,7 @@ func authorize(t *testing.T, ts *httptest.Server, redirect, challenge string) *h
 	t.Helper()
 	q := url.Values{
 		"response_type": {"code"}, "client_id": {clientID}, "redirect_uri": {redirect},
-		"scope": {"openid"}, "state": {"spike-state-123"}, "code_challenge": {challenge}, "code_challenge_method": {"S256"},
+		"scope": {"openid offline_access"}, "state": {"spike-state-123"}, "code_challenge": {challenge}, "code_challenge_method": {"S256"},
 	}
 	req, _ := http.NewRequest(http.MethodGet, ts.URL+"/authorize?"+q.Encode(), nil)
 	req.SetBasicAuth("alice@example.com", "spike-password")
@@ -167,5 +168,78 @@ func TestUnregisteredRedirectURI(t *testing.T) {
 	}
 	if loc := resp.Header.Get("Location"); strings.Contains(loc, "localhost:9999") {
 		t.Fatalf("redirected to %q", loc)
+	}
+}
+
+func refresh(t *testing.T, ts *httptest.Server, token string) (int, map[string]any) {
+	t.Helper()
+	resp, err := http.PostForm(ts.URL+"/token", url.Values{
+		"grant_type": {"refresh_token"}, "refresh_token": {token}, "client_id": {clientID},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	var body map[string]any
+	_ = json.NewDecoder(resp.Body).Decode(&body)
+	return resp.StatusCode, body
+}
+
+func firstTokens(t *testing.T, ts *httptest.Server) map[string]any {
+	t.Helper()
+	verifier, challenge := pkce()
+	status, body := exchange(t, ts, authCode(t, ts, challenge), verifier)
+	if status != http.StatusOK || body["refresh_token"] == nil {
+		t.Fatalf("token status %d body %v", status, body)
+	}
+	return body
+}
+
+func TestRefreshTokenRotation(t *testing.T) {
+	ts := startServer(t)
+	old := firstTokens(t, ts)["refresh_token"].(string)
+	status, second := refresh(t, ts, old)
+	if status != http.StatusOK {
+		t.Fatalf("refresh status %d body %v", status, second)
+	}
+	if second["refresh_token"] == nil || second["refresh_token"] == old {
+		t.Fatalf("refresh token not rotated: %v", second)
+	}
+	if status, body := refresh(t, ts, old); status != http.StatusBadRequest {
+		t.Fatalf("old refresh token accepted: status %d body %v", status, body)
+	}
+}
+
+func TestRefreshPicksUpPermissionChange(t *testing.T) {
+	ts := startServer(t)
+	pool, err := pgxpool.New(context.Background(), os.Getenv("DATABASE_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	set := func(p []string) {
+		if _, err := pool.Exec(context.Background(), `UPDATE memberships SET permissions = $1`, p); err != nil {
+			t.Fatal(err)
+		}
+	}
+	t.Cleanup(func() { set([]string{"links:read", "links:write"}) })
+	old := firstTokens(t, ts)["refresh_token"].(string)
+	set([]string{"links:read"})
+	status, body := refresh(t, ts, old)
+	if status != http.StatusOK {
+		t.Fatalf("refresh status %d body %v", status, body)
+	}
+	sig, err := jose.ParseSigned(body["access_token"].(string))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var claims struct {
+		Permissions []string `json:"permissions"`
+	}
+	if err := json.Unmarshal(sig.UnsafePayloadWithoutVerification(), &claims); err != nil {
+		t.Fatal(err)
+	}
+	if !reflect.DeepEqual(claims.Permissions, []string{"links:read"}) {
+		t.Errorf("permissions after refresh = %v, want [links:read]", claims.Permissions)
 	}
 }

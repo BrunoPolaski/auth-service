@@ -31,7 +31,7 @@ type record struct {
 }
 
 func (s *store) GetClient(ctx context.Context, id string) (fosite.Client, error) {
-	c := &fosite.DefaultClient{ID: id, Public: true, ResponseTypes: []string{"code"}}
+	c := &fosite.DefaultClient{ID: id, Public: true, ResponseTypes: []string{"code"}, Scopes: []string{"offline_access"}, Audience: []string{id}}
 	err := s.db.QueryRow(ctx, `SELECT redirect_uris, allowed_flows FROM applications WHERE client_id = $1`, id).
 		Scan(&c.RedirectURIs, &c.GrantTypes)
 	if errors.Is(err, pgx.ErrNoRows) {
